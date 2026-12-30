@@ -10,6 +10,8 @@
     <link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;600;700&family=Nunito:wght@600;700;800&display=swap" rel="stylesheet">
     <!-- Client-side QR Code Generator -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+    <!-- WebRTC peer-to-peer connection for the phone controller -->
+    <script src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js"></script>
     <style>
         body {
             font-family: 'Nunito', sans-serif;
@@ -497,80 +499,101 @@
         </div>
     </div>
 
-    <script type="module">
-        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-        import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-        import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
-
-        // Expose lightweight cloud sync bridge for the game script
+    <script>
         window.CloudSync = {
             enabled: false,
-            roomRef: null,
+            peer: null,
+            connection: null,
+            connections: new Set(),
+            latestState: null,
             async init(roomCode, onRemoteUpdate, onStatusChange) {
-                try {
-                    if (typeof __firebase_config === 'undefined' || !__firebase_config) {
-                        onStatusChange('offline');
-                        return;
-                    }
-                    const firebaseConfig = JSON.parse(__firebase_config);
-                    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
-                    const app = initializeApp(firebaseConfig);
-                    const auth = getAuth(app);
-                    const db = getFirestore(app);
-
-                    if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-                        await signInWithCustomToken(auth, __initial_auth_token);
-                    } else {
-                        await signInAnonymously(auth);
-                    }
-
-                    if (!auth.currentUser) {
-                        onStatusChange('offline');
-                        return;
-                    }
-
-                    this.roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'winding_path_rooms', roomCode);
-                    this.enabled = true;
-                    onStatusChange('connected');
-
-                    onSnapshot(
-                        this.roomRef,
-                        (snap) => {
-                            if (snap.exists()) {
-                                onRemoteUpdate(snap.data());
-                            }
-                        },
-                        () => {
-                            onStatusChange('offline');
-                        }
-                    );
-                } catch (err) {
+                if (typeof Peer === 'undefined') {
+                    console.error('PeerJS failed to load.');
                     onStatusChange('offline');
+                    return;
                 }
+                const isController = new URLSearchParams(window.location.search).get('controller') === '1';
+                const hostPeerId = `winding-path-${roomCode.toLowerCase()}`;
+                const peer = new Peer(isController ? undefined : hostPeerId);
+                this.peer = peer;
+
+                const attachConnection = (connection) => {
+                    if (isController) {
+                        this.connection = connection;
+                    } else {
+                        this.connections.add(connection);
+                    }
+
+                    connection.on('open', () => {
+                        this.enabled = true;
+                        onStatusChange('connected');
+                        if (isController) {
+                            this.pingController();
+                        } else if (this.latestState) {
+                            connection.send({ type: 'state', state: this.latestState });
+                        }
+                    });
+
+                    connection.on('data', (message) => {
+                        if (!message || typeof message !== 'object') return;
+                        if (message.type === 'state' && isController) {
+                            onRemoteUpdate({ state: message.state });
+                        } else if (message.type === 'command' && !isController) {
+                            onRemoteUpdate({ command: message.command });
+                        } else if (message.type === 'ping' && !isController) {
+                            onRemoteUpdate({ phoneConnected: true });
+                        }
+                    });
+
+                    connection.on('close', () => {
+                        if (isController) {
+                            this.connection = null;
+                            this.enabled = false;
+                            onStatusChange('offline');
+                        } else {
+                            this.connections.delete(connection);
+                            this.enabled = this.connections.size > 0;
+                            onStatusChange(this.enabled ? 'phone' : 'connected');
+                        }
+                    });
+
+                    connection.on('error', (error) => {
+                        console.error('PeerJS data connection error:', error);
+                        if (isController) onStatusChange('offline');
+                    });
+                };
+
+                peer.on('open', () => {
+                    if (isController) {
+                        attachConnection(peer.connect(hostPeerId, { reliable: true }));
+                    } else {
+                        this.enabled = true;
+                        onStatusChange('connected');
+                    }
+                });
+
+                peer.on('connection', (connection) => {
+                    if (!isController) attachConnection(connection);
+                });
+
+                peer.on('error', (error) => {
+                    console.error('PeerJS connection error:', error);
+                    this.enabled = false;
+                    onStatusChange('offline');
+                });
             },
             async pushState(state) {
-                if (!this.enabled || !this.roomRef) return;
-                try {
-                    await setDoc(this.roomRef, { state, updatedAt: Date.now() }, { merge: true });
-                } catch (e) {
-                    // Fail gracefully for local play
-                }
+                this.latestState = state;
+                this.connections.forEach((connection) => {
+                    if (connection.open) connection.send({ type: 'state', state });
+                });
             },
             async sendCommand(command) {
-                if (!this.enabled || !this.roomRef) return;
-                try {
-                    await setDoc(this.roomRef, { command: { ...command, ts: Date.now() } }, { merge: true });
-                } catch (e) {
-                    // Fail gracefully
-                }
+                if (!this.connection?.open) return;
+                this.connection.send({ type: 'command', command: { ...command, ts: Date.now() } });
             },
             async pingController() {
-                if (!this.enabled || !this.roomRef) return;
-                try {
-                    await setDoc(this.roomRef, { phoneConnected: true, phonePingAt: Date.now() }, { merge: true });
-                } catch (e) {
-                    // Fail gracefully
-                }
+                if (this.connection?.open) this.connection.send({ type: 'ping' });
             }
         };
     </script>
@@ -619,7 +642,7 @@
             } else {
                 pill.className = 'inline-flex items-center gap-2 px-3 py-1 rounded-full bg-slate-100 border border-slate-300 text-slate-600 text-xs font-extrabold mb-4';
                 dot.className = 'w-2.5 h-2.5 rounded-full bg-slate-400';
-                text.textContent = 'Local mode (cloud sync offline)';
+                text.textContent = 'Connection unavailable';
             }
         }
 
@@ -819,7 +842,7 @@
                         window.CloudSync?.pingController();
                     } else {
                         dot.className = 'w-2.5 h-2.5 rounded-full bg-red-400';
-                        txt.textContent = 'Offline';
+                        txt.textContent = 'TV offline — check connection';
                     }
                 }
             );
