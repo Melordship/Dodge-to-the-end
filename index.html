@@ -405,7 +405,7 @@
                 📱
             </div>
             <h3 class="font-display text-2xl font-bold text-violet-900">Phone Controller</h3>
-            <p class="text-xs font-bold text-slate-600 mt-1 mb-4">Scan with your phone camera to use it as the dice &amp; remote!</p>
+            <p class="text-xs font-bold text-slate-600 mt-1 mb-4">Scan to choose players and start the game from your phone, then use it as the dice &amp; remote!</p>
 
             <!-- QR Code Container -->
             <div class="bg-white p-4 rounded-2xl border-4 border-violet-200 inline-flex items-center justify-center shadow-inner mb-3 min-w-[220px] min-h-[220px]">
@@ -620,6 +620,7 @@
         let currentGamePhase = 'setup'; // setup | idle | rolling | swap | won
         let lastProcessedCmdTs = 0;
         let qrGenerated = false;
+        let controllerConnected = false;
 
         function getControllerUrl() {
             return `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(roomCode)}&controller=1`;
@@ -816,7 +817,9 @@
             ctrlView.classList.remove('hidden');
             ctrlView.classList.add('flex');
             document.getElementById('ctrl-room-code').textContent = `Room: ${roomCode}`;
-            document.getElementById('setup-modal').classList.add('hidden');
+            const setupModal = document.getElementById('setup-modal');
+            setupModal.classList.add('hidden');
+            setupModal.classList.remove('flex');
 
             document.getElementById('ctrl-roll-btn').addEventListener('click', () => {
                 navigator.vibrate?.(50);
@@ -831,9 +834,22 @@
             window.CloudSync?.init(
                 roomCode,
                 (data) => {
-                    if (data && data.state) renderControllerUI(data.state);
+                    if (!data?.state) return;
+                    if (data.state.gamePhase === 'setup') {
+                        showControllerSetup(data.state);
+                    } else {
+                        setupModal.classList.add('hidden');
+                        setupModal.classList.remove('flex');
+                        ctrlView.classList.remove('hidden');
+                        ctrlView.classList.add('flex');
+                        renderControllerUI(data.state);
+                    }
                 },
                 (status) => {
+                    controllerConnected = status === 'connected';
+                    const startButton = document.getElementById('start-game-btn');
+                    startButton.disabled = !controllerConnected;
+                    startButton.textContent = controllerConnected ? 'Start Game' : 'Connecting to TV...';
                     const dot = document.getElementById('ctrl-sync-dot');
                     const txt = document.getElementById('ctrl-sync-text');
                     if (status === 'connected') {
@@ -1640,10 +1656,35 @@
             const modal = document.getElementById('setup-modal');
             modal.classList.remove('hidden');
             modal.classList.add('flex');
+            if (!isControllerMode) pushTvStateToCloud('setup');
         }
 
-        function startGameFromSetup() {
-            saveCurrentInputs();
+        function showControllerSetup(state) {
+            const statePlayers = Array.isArray(state?.players) ? state.players : [];
+            if (statePlayers.length >= 2 && statePlayers.length <= PLAYER_PALETTES.length) {
+                selectedPlayerCount = statePlayers.length;
+                savedNames = statePlayers.map(player =>
+                    typeof player.name === 'string' ? player.name : ''
+                );
+            }
+
+            renderSetupCountButtons();
+            renderSetupInputs();
+            const startButton = document.getElementById('start-game-btn');
+            startButton.disabled = !controllerConnected;
+            startButton.textContent = controllerConnected ? 'Start Game' : 'Connecting to TV...';
+
+            const controllerView = document.getElementById('controller-view');
+            controllerView.classList.add('hidden');
+            controllerView.classList.remove('flex');
+            const modal = document.getElementById('setup-modal');
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+        }
+
+        function startGameWithNames(names) {
+            selectedPlayerCount = names.length;
+            savedNames = names.slice();
             players = [];
             for (let i = 0; i < selectedPlayerCount; i++) {
                 const pal = PLAYER_PALETTES[i];
@@ -1666,6 +1707,26 @@
 
             document.getElementById('header-subtitle').textContent = `${players.length}-Player Hand-Drawn Board Game`;
             resetGame();
+        }
+
+        function startGameFromSetup() {
+            saveCurrentInputs();
+            const names = Array.from({ length: selectedPlayerCount }, (_, i) =>
+                (savedNames[i] || '').trim().slice(0, 18) || `Player ${i + 1}`
+            );
+
+            if (isControllerMode) {
+                window.CloudSync?.sendCommand({ type: 'setup', playerCount: names.length, playerNames: names });
+                const modal = document.getElementById('setup-modal');
+                modal.classList.add('hidden');
+                modal.classList.remove('flex');
+                const controllerView = document.getElementById('controller-view');
+                controllerView.classList.remove('hidden');
+                controllerView.classList.add('flex');
+                return;
+            }
+
+            startGameWithNames(names);
         }
 
         function resetGame() {
@@ -1734,6 +1795,7 @@
             buildBoardSVG();
             renderDie(1);
             openSetupModal();
+            openQrModal();
 
             window.CloudSync?.init(
                 roomCode,
@@ -1746,7 +1808,21 @@
                     if (!cmd || !cmd.ts || cmd.ts <= lastProcessedCmdTs) return;
                     lastProcessedCmdTs = cmd.ts;
 
-                    if (cmd.type === 'roll' && !isBusy && !gameOver && players.length > 0 && currentGamePhase === 'idle') {
+                    if (cmd.type === 'setup' && currentGamePhase === 'setup') {
+                        const count = cmd.playerCount;
+                        if (
+                            Number.isInteger(count) &&
+                            count >= 2 &&
+                            count <= PLAYER_PALETTES.length &&
+                            Array.isArray(cmd.playerNames) &&
+                            cmd.playerNames.length >= count
+                        ) {
+                            const names = cmd.playerNames.slice(0, count).map((name, i) =>
+                                typeof name === 'string' ? name.trim().slice(0, 18) || `Player ${i + 1}` : `Player ${i + 1}`
+                            );
+                            startGameWithNames(names);
+                        }
+                    } else if (cmd.type === 'roll' && !isBusy && !gameOver && players.length > 0 && currentGamePhase === 'idle') {
                         handleRoll();
                     } else if (cmd.type === 'swap' && currentGamePhase === 'swap') {
                         const target = players.find(p => p.id === cmd.targetId);
